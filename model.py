@@ -1,7 +1,6 @@
 
 import os
 import warnings
-# 根据你的GPU设置对应的架构
 os.environ['PYTHONWARNINGS'] = 'ignore'
 warnings.filterwarnings('ignore')
 
@@ -18,38 +17,38 @@ import math
 HEAD_SIZE = 24
 T_MAX = 4096
 
-# ===== RWKV 经典 token-shift 初始化（model.py 的改写版，其余结构不变）=====
-# 与 RWKV-6 / Vision-RWKV / URWKV 相同：设 r = 1 - l/N（l、N 的取法见下面的 DEPTH_INDEX），
-# c 为通道序号、ramp_c = c/C，则 token-shift 系数初始化为
+# ===== Initialization (RWKV-style token shift, depth-dependent decay) =====
+# As in RWKV-6 / Vision-RWKV: with r = 1 - l/N (l and N, see DEPTH_INDEX),
+# channel index c and ramp_c = c/C, the token-shift coefficients are initialized as
 #   SSM: mu_k = 1 - ramp^r,  mu_v = 1 - (ramp^r + 0.3*(l/(N-1))),  mu_r = 1 - ramp^(0.5 r)
-#   CFM: mu_k = mu_r = 1 - ramp^r（CFM 新增 token-shift，原 model.py 的 CFM 没有）
-# 浅层（r≈1）各通道从"全取邻居"到"全取自身"线性分布，越深（r→0）越偏向取自身。
-# 混合公式沿用 model.py / RWKV-6 的写法：x + mu * (shift(x) - x)。
-CLASSIC_SHIFT_SSM = True    # False：SSM 用原来的常数 0.9 / 0.9 / 0.6
-CLASSIC_SHIFT_CFM = True    # False：CFM 不做 token-shift（与原 model.py 相同）
-MIX_GATE = 'none'           # 'none'：去掉 CFM 的门控 g，CFM 输出 = AFF 输出
-                            # 'depth'：保留 g，初始化为 1 - l/N（与原 model.py 相同）
-DEPTH_INDEX = 'block'       # 'block'：l 为全网 block 序号 0..23、N=24（RWKV / Vision-RWKV 的做法），
-                            #          token-shift、衰减 w、u、g 的深度初始化都按 block 逐个变化
-                            # 'module'：l 为 RWKVM 序号 0..3、N=4，同一 RWKVM 内 6 个 block 相同（原 model.py）
-GAMMA_ON_BRANCH = True      # True：x = x + γ⊙F(LN(x))（Vision-RWKV / URWKV 的 layer scale 写法）
-                            # False：x = γ⊙x + F(LN(x))（原 model.py：γ 乘在残差上）
-FIX_LN0 = True              # True：ln0 只加在全网第一个 block（RWKV 的做法）
-                            # False：RWKVM1 的 6 个 block 每个都对残差流做一次 ln0（原 model.py 的行为）
-LEARNABLE_RHO = True       # True：Top-K 保留比例 ρ 用直通估计（STE）变成可学习（与 model_learnrho.py 相同）
-                            # 训练时由 train.py --learn_rho 打开；推理时保持 False 即可
-                            # （前向都是硬 Top-K，与可学习版至多差 1 个位置）
-RHO_TAU = 0.05              # 软 mask 的温度：越小越接近硬阈值
+#   CFM: mu_k = mu_r = 1 - ramp^r
+# In shallow blocks (r ~ 1) the channels range from 'all neighbour' to 'all self'; deeper blocks (r -> 0) lean to 'self'.
+# Mixing: x + mu * (shift(x) - x), as in RWKV-6.
+CLASSIC_SHIFT_SSM = True    # False: constant SSM token-shift coefficients 0.9 / 0.9 / 0.6
+CLASSIC_SHIFT_CFM = True    # False: no token shift in CFM
+MIX_GATE = 'none'           # 'none': no output gate g in CFM, the CFM output is the AFF output
+                            # 'depth': keep g, initialized to 1 - l/N
+DEPTH_INDEX = 'block'       # 'block': l is the block index 0..23 over the whole network, N = 24 (as in RWKV / Vision-RWKV);
+                            #          the depth-dependent initialization of token shift, decay w, u and g varies per block
+                            # 'module': l is the RWKVM index 0..3, N = 4; the 6 blocks of one RWKVM are initialized alike
+GAMMA_ON_BRANCH = True      # True: x = x + γ⊙F(LN(x)) (layer scale on the branch, as in Vision-RWKV)
+                            # False: x = γ⊙x + F(LN(x)) (γ on the residual)
+FIX_LN0 = True              # True: ln0 only in the first block of the network (as in RWKV)
+                            # False: ln0 in each of the 6 blocks of RWKVM1
+LEARNABLE_RHO = True       # True: the Top-K retention ratio ρ is learned with a straight-through estimator (STE)
+                            # set by train.py --learn_rho; the forward pass is a hard Top-K in both cases
+
+RHO_TAU = 0.05              # temperature of the soft mask used for the gradient (smaller = closer to the hard threshold)
 
 
 def classic_maa(n_embd, layer_id, n_layer):
-    """返回 (ramp^r, ratio_0_to_1, r)，r = ratio_1_to_almost0。与 RWKV-6 源码一致。"""
+    """Returns (ramp, ratio_0_to_1, r) with r = ratio_1_to_almost0, as in the RWKV-6 code."""
     ratio_0_to_1 = layer_id / max(n_layer - 1, 1)
     ratio_1_to_almost0 = 1.0 - layer_id / n_layer
     ddd = torch.arange(n_embd, dtype=torch.float32).reshape(1, 1, n_embd) / n_embd
     return ddd, ratio_0_to_1, ratio_1_to_almost0
 
-# 加载CUDA WKV算子
+# CUDA WKV kernel
 this_dir = os.path.dirname(os.path.abspath(__file__))
 cpp_path = os.path.join(this_dir, 'cuda', 'wkv6_op.cpp')
 cu_path = os.path.join(this_dir, 'cuda', 'wkv6_cuda.cu')
@@ -120,7 +119,7 @@ class WKV_6(torch.autograd.Function):
             gu = torch.sum(gu, 0).view(H, C // H)
             return (None, None, None, None, gr, gk, gv, gw, gu)
 
-WKV_KERNEL = 'chunk'          # 'cuda'：原来的串行核 cuda/wkv6_cuda.cu；'chunk'：分块并行（wkv_chunk.py，需要 flash-linear-attention）
+WKV_KERNEL = 'chunk'          # 'cuda': serial kernel cuda/wkv6_cuda.cu; 'chunk': chunk-parallel (wkv_chunk.py, needs flash-linear-attention)
 
 
 def RUN_CUDA_RWKV6(B, T, C, H, r, k, v, w, u):
@@ -133,8 +132,8 @@ def RUN_CUDA_RWKV6(B, T, C, H, r, k, v, w, u):
 def q_shift_multihead(input, shift_pixel=1, head_dim=HEAD_SIZE,
                       patch_resolution=None, with_cls_token=False):
     """
-    多头位移机制
-    每个head的不同通道关注不同的空间方向
+    Multi-head token shift:
+    the channel groups of each head are shifted in different spatial directions.
     """
     B, N, C = input.shape
     assert C % head_dim == 0
@@ -146,7 +145,7 @@ def q_shift_multihead(input, shift_pixel=1, head_dim=HEAD_SIZE,
         B, -1, head_dim, patch_resolution[0], patch_resolution[1])
     B, _, _, H, W = input.shape
     output = torch.zeros_like(input)
-    # 四个方向的位移
+    # shifts in four directions
     output[:, :, 0:int(head_dim):4, :, shift_pixel:W] = \
         input[:, :, 0:int(head_dim):4, :, 0:W - shift_pixel]
     output[:, :, 1:int(head_dim):4, :, 0:W - shift_pixel] = \
@@ -209,7 +208,7 @@ class PatchUnEmbed(nn.Module):
 
 class AdaptiveFrequencyMixer(nn.Module):
     """
-    自适应频率混合模块
+    Adaptive Frequency Mixing (AFM): reweights radial bands of the 2-D DCT spectrum.
     """
 
     def __init__(self, channels, num_freq_bands=4):
@@ -217,16 +216,16 @@ class AdaptiveFrequencyMixer(nn.Module):
         self.channels = channels
         self.num_freq_bands = num_freq_bands
 
-        # 使用register_buffer而不是None，避免重复创建
+        # register_buffer instead of None, so the cache is not re-created
         self.register_buffer('dct_matrix_h_cached', None, persistent=False)
         self.register_buffer('dct_matrix_w_cached', None, persistent=False)
         self.register_buffer('current_h', torch.tensor(0), persistent=False)
         self.register_buffer('current_w', torch.tensor(0), persistent=False)
 
-        # 频率分段自适应权重
+        # static band weights
         self.freq_weights = nn.Parameter(torch.ones(num_freq_bands, channels))
 
-        # 频率门控网络
+        # content-adaptive band gate
         self.freq_gate = nn.Sequential(
             nn.AdaptiveAvgPool2d(1),
             nn.Conv2d(channels, channels // 4, 1),
@@ -235,7 +234,7 @@ class AdaptiveFrequencyMixer(nn.Module):
             nn.Sigmoid()
         )
 
-        # 频率增强投影
+        # output projection
         self.freq_proj = nn.Sequential(
             nn.Conv2d(channels, channels, 1),
             nn.GELU(),
@@ -243,7 +242,7 @@ class AdaptiveFrequencyMixer(nn.Module):
         )
 
     def create_dct_matrix(self, N, device):
-        """创建DCT变换矩阵 - 直接在目标设备上创建"""
+        """DCT-II transform matrix, created directly on the target device."""
         n = torch.arange(N, dtype=torch.float32, device=device).reshape((1, N))
         k = torch.arange(N, dtype=torch.float32, device=device).reshape((N, 1))
         dct_matrix = torch.sqrt(torch.tensor(2.0 / N, device=device)) * torch.cos(
@@ -252,9 +251,9 @@ class AdaptiveFrequencyMixer(nn.Module):
         return dct_matrix
 
     def get_dct_matrices(self, H, W, device):
-        """智能缓存管理"""
-        # 检查是否需要更新缓存
-        # 用缓存矩阵自身的尺寸判断，不用 .item()（.item() 每次都让 GPU 同步，也会打断 torch.compile）
+        """Cache the DCT matrices for the current input size."""
+        # rebuild the cache only if the size changed
+        # compare with the cached matrix size instead of .item() (avoids a GPU sync)
         need_update_h = (self.dct_matrix_h_cached is None or
                          self.dct_matrix_h_cached.shape[0] != H or self.dct_matrix_h_cached.device != device)
         need_update_w = (self.dct_matrix_w_cached is None or
@@ -272,38 +271,38 @@ class AdaptiveFrequencyMixer(nn.Module):
 
     def dct_2d_batch(self, x):
         """
-        批量二维DCT变换 - 一次处理所有通道
+        Batched 2-D DCT of all channels.
         x: [B, C, H, W]
-        返回: [B, C, H, W]
+        Returns: [B, C, H, W]
         """
         B, C, H, W = x.shape
         dct_h, dct_w = self.get_dct_matrices(H, W, x.device)
 
-        # 重塑为 [B*C, H, W] 以便批量矩阵乘法
+        # reshape to [B*C, H, W] for batched matrix multiplication
         x_reshaped = x.reshape(B * C, H, W)
 
-        # 批量DCT: [H, H] @ [B*C, H, W] @ [W, W]^T
-        # 先做列变换: [B*C, H, W] @ [W, W]^T = [B*C, H, W]
+        # batched DCT: [H, H] @ [B*C, H, W] @ [W, W]^T
+        # columns first: [B*C, H, W] @ [W, W]^T = [B*C, H, W]
         temp = torch.matmul(x_reshaped, dct_w.t())
 
-        # 再做行变换: [H, H] @ [B*C, H, W] = [B*C, H, W]
+        # then rows: [H, H] @ [B*C, H, W] = [B*C, H, W]
         result = torch.matmul(dct_h.unsqueeze(0), temp)
 
         return result.reshape(B, C, H, W)
 
     def idct_2d_batch(self, x):
         """
-        批量二维逆DCT变换 - 一次处理所有通道
+        Batched 2-D inverse DCT of all channels.
         x: [B, C, H, W]
-        返回: [B, C, H, W]
+        Returns: [B, C, H, W]
         """
         B, C, H, W = x.shape
         dct_h, dct_w = self.get_dct_matrices(H, W, x.device)
 
-        # 重塑为 [B*C, H, W]
+        # reshape to [B*C, H, W]
         x_reshaped = x.reshape(B * C, H, W)
 
-        # 批量IDCT: [H, H]^T @ [B*C, H, W] @ [W, W]
+        # batched IDCT: [H, H]^T @ [B*C, H, W] @ [W, W]
         temp = torch.matmul(dct_h.t().unsqueeze(0), x_reshaped)
         result = torch.matmul(temp, dct_w)
 
@@ -311,8 +310,8 @@ class AdaptiveFrequencyMixer(nn.Module):
 
     def get_band_masks(self, H, W, device):
         """
-        并行创建所有频段掩码
-        返回: [num_freq_bands, H, W]
+        Masks of all frequency bands.
+        Returns: [num_freq_bands, H, W]
         """
         if not hasattr(self, '_band_masks_cache') or self._band_masks_cache.shape[-2:] != (H, W):
             h_coords = torch.arange(H, device=device).view(-1, 1).expand(H, W)
@@ -320,7 +319,7 @@ class AdaptiveFrequencyMixer(nn.Module):
             freq_dist = torch.sqrt((h_coords.float() / H) ** 2 + (w_coords.float() / W) ** 2)
             freq_dist = freq_dist / freq_dist.max()
 
-            # 并行创建所有频段的掩码
+            # masks of all bands at once
             band_indices = torch.arange(self.num_freq_bands, device=device).view(-1, 1, 1)
             lower = band_indices.float() / self.num_freq_bands
             upper = (band_indices.float() + 1) / self.num_freq_bands
@@ -329,7 +328,7 @@ class AdaptiveFrequencyMixer(nn.Module):
             band_masks = ((freq_dist.unsqueeze(0) >= lower) &
                           (freq_dist.unsqueeze(0) < upper)).float()
 
-            # 最后一个频段包含所有剩余频率
+            # the last band contains all remaining frequencies
             band_masks[-1] = (freq_dist >= (self.num_freq_bands - 1) / self.num_freq_bands).float()
 
             self._band_masks_cache = band_masks
@@ -340,26 +339,26 @@ class AdaptiveFrequencyMixer(nn.Module):
     def forward(self, x):
         """
         x: [B, C, H, W]
-        返回: [B, C, H, W] 频率增强后的特征
+        Returns: [B, C, H, W] frequency-reweighted features
         """
         B, C, H, W = x.shape
-        x = x.float()  # 确保使用float32
+        x = x.float()  # float32
 
-        # 批量DCT变换到频率域 - 一次处理所有通道
+        # 2-D DCT of all channels
         freq_map = self.dct_2d_batch(x)  # [B, C, H, W]
 
-        # 获取频段掩码
+        # band masks
         band_masks = self.get_band_masks(H, W, x.device)  # [num_freq_bands, H, W]
 
-        # 内容自适应的频率门控
+        # content-adaptive band gate
         gate = self.freq_gate(x)  # [B, num_freq_bands * C, 1, 1]
         gate = gate.view(B, self.num_freq_bands, C, 1, 1)
 
-        # 结合静态和动态频率权重
+        # combine static and content-adaptive band weights
         combined_weights = self.freq_weights.view(1, self.num_freq_bands, C, 1, 1) * gate
         # [B, num_freq_bands, C, 1, 1]
 
-        # 并行应用所有频段的权重
+        # apply the weights of all bands
         # freq_map: [B, C, H, W] -> [B, 1, C, H, W]
         # band_masks: [num_freq_bands, H, W] -> [1, num_freq_bands, 1, H, W]
         # combined_weights: [B, num_freq_bands, C, 1, 1]
@@ -367,16 +366,16 @@ class AdaptiveFrequencyMixer(nn.Module):
         freq_map_expanded = freq_map.unsqueeze(1)  # [B, 1, C, H, W]
         band_masks_expanded = band_masks.unsqueeze(0).unsqueeze(2)  # [1, num_freq_bands, 1, H, W]
 
-        # 并行计算所有频段的加权频率 [B, num_freq_bands, C, H, W]
+        # weighted spectrum of each band [B, num_freq_bands, C, H, W]
         weighted_bands = freq_map_expanded * combined_weights * band_masks_expanded
 
-        # 对所有频段求和 [B, C, H, W]
+        # sum over bands [B, C, H, W]
         weighted_freq = weighted_bands.sum(dim=1)
 
-        # 批量逆DCT变换回空间域 - 一次处理所有通道
+        # inverse DCT back to the spatial domain
         spatial_map = self.idct_2d_batch(weighted_freq)  # [B, C, H, W]
 
-        # 频率增强投影
+        # output projection
         enhanced = self.freq_proj(spatial_map)
 
         return enhanced
@@ -384,15 +383,15 @@ class AdaptiveFrequencyMixer(nn.Module):
 
 class AdaptiveFeatureFusion(nn.Module):
     """
-    自适应特征融合（推荐）
-    结合全局门控、局部门控和残差连接
+    Adaptive Feature Fusion (AFF):
+    global (channel) gate, local (spatial) gate and residual connection.
     """
 
     def __init__(self, dim, reduction=4):
         super().__init__()
         self.dim = dim
 
-        # 全局门控（类似SENet）
+        # global gate (SE-like)
         self.global_gate = nn.Sequential(
             nn.AdaptiveAvgPool1d(1),
             nn.Conv1d(dim * 2, dim // reduction, 1),
@@ -401,21 +400,21 @@ class AdaptiveFeatureFusion(nn.Module):
             nn.Sigmoid()
         )
 
-        # 局部门控
+        # local gate
         self.local_gate = nn.Sequential(
             nn.Conv1d(dim * 2, dim, 1),
             nn.ReLU(inplace=True),
             nn.Conv1d(dim, 2, 1),
         )
 
-        # 特征增强
+        # feature enhancement
         self.enhance = nn.Sequential(
             nn.Linear(dim, dim),
             nn.GELU(),
             nn.Linear(dim, dim)
         )
 
-        # 可学习的温度参数
+        # learnable temperature
         self.temperature = nn.Parameter(torch.ones(1))
 
     def forward(self, x_dense, x_sparse):
@@ -424,40 +423,40 @@ class AdaptiveFeatureFusion(nn.Module):
         """
         B, T, C = x_dense.shape
 
-        # 拼接特征
+        # concatenate the two branches
         x_cat = torch.cat([x_dense, x_sparse], dim=-1)  # [B, T, 2C]
         x_cat_t = x_cat.permute(0, 2, 1)  # [B, 2C, T]
 
-        # 全局门控（通道注意力）
+        # global gate (channel attention)
         global_weights = self.global_gate(x_cat_t)  # [B, 2C, 1]
         global_weights = global_weights.permute(0, 2, 1)  # [B, 1, 2C]
 
-        # 应用全局门控
+        # apply the global gate
         x_cat_gated = x_cat * global_weights  # [B, T, 2C]
 
-        # 分离两个分支
+        # split the two branches
         x_dense_gated = x_cat_gated[:, :, :C]
         x_sparse_gated = x_cat_gated[:, :, C:]
 
-        # 局部门控（空间注意力）
+        # local gate (spatial attention)
         x_cat_t = x_cat.permute(0, 2, 1)  # [B, 2C, T]
         local_logits = self.local_gate(x_cat_t)  # [B, 2, T]
         local_weights = torch.softmax(local_logits / self.temperature, dim=1)  # [B, 2, T]
         local_weights = local_weights.permute(0, 2, 1).unsqueeze(-1)  # [B, T, 2, 1]
 
-        # 堆叠特征
+        # stack the features
         x_stack = torch.stack([x_dense_gated, x_sparse_gated], dim=2)  # [B, T, 2, C]
 
-        # 局部加权融合
+        # locally weighted fusion
         output = (x_stack * local_weights).sum(dim=2)  # [B, T, C]
 
-        # 特征增强
+        # feature enhancement
         output = output + self.enhance(output)
 
         return output
 
 class SparseRWKV_Branch(nn.Module):
-    """稀疏RWKV分支 - 使用完整时间衰减机制"""
+    """Sparse Spatial Mix (SSM): bidirectional WKV with Top-K gated keys and data-dependent decay."""
 
     def __init__(self, n_embd, n_head, n_layer, layer_id, shift_pixel=1):
         super().__init__()
@@ -468,10 +467,10 @@ class SparseRWKV_Branch(nn.Module):
         self.head_size = n_embd // n_head
         self.shift_pixel = shift_pixel
 
-        # 稀疏度控制
+        # sparsity (rho = sigmoid(sparse_ratio))
         self.sparse_ratio = nn.Parameter(torch.tensor(0.7))
 
-        # 稀疏分支的位移参数
+        # token-shift parameters
         if CLASSIC_SHIFT_SSM:
             ddd, r01, r10 = classic_maa(n_embd, layer_id, n_layer)
             self.time_maa_k = nn.Parameter(1.0 - torch.pow(ddd, r10))
@@ -482,22 +481,22 @@ class SparseRWKV_Branch(nn.Module):
             self.time_maa_v = nn.Parameter(torch.ones(1, 1, n_embd) * 0.9)
             self.time_maa_r = nn.Parameter(torch.ones(1, 1, n_embd) * 0.6)
 
-        # ===== 时间衰减初始化 =====
+        # ===== decay initialization =====
         with torch.no_grad():
             ratio_0_to_1 = self.layer_id / max(self.n_layer - 1, 1)
 
-            # 层次化衰减速度
+            # depth-dependent decay speed
             decay_speed = torch.ones(self.n_embd)
             for n in range(self.n_embd):
                 decay_speed[n] = -6 + 5 * (n / (self.n_embd - 1)) ** (0.7 + 1.3 * ratio_0_to_1)
             self.time_decay = nn.Parameter(decay_speed.reshape(1, 1, self.n_embd))
 
-            # 动态衰减调整参数
+            # data-dependent decay adjustment
             TIME_DECAY_EXTRA_DIM = 16
             self.time_decay_w1 = nn.Parameter(torch.zeros(self.n_embd, TIME_DECAY_EXTRA_DIM))
             self.time_decay_w2 = nn.Parameter(torch.zeros(TIME_DECAY_EXTRA_DIM, self.n_embd).uniform_(-1e-2, 1e-2))
 
-            # 添加time_faaaa参数（u）
+            # bonus u (time_faaaa)
             tmp = torch.zeros(self.n_embd)
             for n in range(self.n_embd):
                 zigzag = ((n + 1) % 3 - 1) * 0.1
@@ -513,10 +512,10 @@ class SparseRWKV_Branch(nn.Module):
         self.ln_x = nn.LayerNorm(n_embd)
 
     def sparse_gate(self, x):
-        """Top-K 门控。LEARNABLE_RHO=False：与原 model.py 相同，ρ 无梯度。
-        LEARNABLE_RHO=True：与 model_learnrho.py 相同的直通估计——前向是硬 Top-K
-        （保留 importance 最大的约 ρT 个位置），反向把它看作 sigmoid((q-(1-ρ))/τ) 求导，
-        q=(rank+0.5)/T 是按 importance 排名的分位数，这样 ρ 能拿到梯度。"""
+        """Top-K gate on the keys. LEARNABLE_RHO=False: rho gets no gradient.
+        LEARNABLE_RHO=True: straight-through estimator. The forward pass is a hard Top-K
+        (keeps the ~rho*T positions with the largest importance); the backward pass uses the gradient of
+        sigmoid((q-(1-rho))/tau), where q=(rank+0.5)/T is the importance quantile, so that rho gets a gradient."""
         B, T, C = x.shape
         if not LEARNABLE_RHO:
             with torch.no_grad():
@@ -527,21 +526,21 @@ class SparseRWKV_Branch(nn.Module):
                 mask.scatter_(1, topk_indices.unsqueeze(-1), 1.0)
             return mask
 
-        rho = torch.sigmoid(self.sparse_ratio.float())                  # 保留比例，有梯度
+        rho = torch.sigmoid(self.sparse_ratio.float())                  # retention ratio, with gradient
         with torch.no_grad():
             importance = torch.norm(x.float(), dim=-1)                  # [B, T]
-            rank = importance.argsort(dim=1).argsort(dim=1).float()     # 0..T-1，越大越重要
-            q = (rank + 0.5) / T                                        # (0,1) 上均匀
+            rank = importance.argsort(dim=1).argsort(dim=1).float()     # 0..T-1, larger = more important
+            q = (rank + 0.5) / T                                        # uniform in (0, 1)
             hard = (q >= 1.0 - rho.detach()).float()
-            hard = torch.maximum(hard, (rank == T - 1).float())         # 至少保留 1 个位置
+            hard = torch.maximum(hard, (rank == T - 1).float())         # keep at least one position
         soft = torch.sigmoid((q - (1.0 - rho)) / RHO_TAU)
-        mask = hard + soft - soft.detach()                              # 前向 = hard，反向走 soft
+        mask = hard + soft - soft.detach()                              # forward: hard, backward: soft
         return mask.unsqueeze(-1).to(x.dtype)
 
     def forward(self, x, patch_resolution):
         B, T, C = x.size()
 
-        # 使用更大位移距离
+        # token shift
         xx = q_shift_multihead(x, shift_pixel=self.shift_pixel,
                                head_dim=self.head_size, patch_resolution=patch_resolution) - x
 
@@ -553,17 +552,17 @@ class SparseRWKV_Branch(nn.Module):
         k = self.key(xk)
         v = self.value(xv)
 
-        # 稀疏门控
+        # sparse gate
         sparse_mask = self.sparse_gate(k)
         k = k * sparse_mask
 
-        # ===== 动态时间衰减计算 =====
-        xw = x  # 或者可以像密集分支一样: x + xx * time_maa_w
+        # ===== data-dependent decay =====
+        xw = x
         ww = torch.tanh(xw @ self.time_decay_w1) @ self.time_decay_w2
         w = self.time_decay + ww
         # ====================================
 
-        # WKV计算，使用可学习的u参数
+        # WKV with the learnable bonus u
         x = RUN_CUDA_RWKV6(B, T, C, self.n_head, r, k, v, w, u=self.time_faaaa)
 
         x = self.ln_x(x)
@@ -572,8 +571,8 @@ class SparseRWKV_Branch(nn.Module):
 
 class ImprovedVRWKV_ChannelMix(nn.Module):
     """
-    改进的RWKV通道混合层
-    融合自适应频率混合和通道shuffle
+    Channel Frequency Mixing (CFM):
+    channel mixing and adaptive frequency mixing (AFM), fused by AFF.
 
     """
 
@@ -587,29 +586,29 @@ class ImprovedVRWKV_ChannelMix(nn.Module):
 
         hidden_sz = hidden_rate * n_embd
 
-        # RWKV通道混合分支
+        # channel-mixing branch
         self.key = nn.Linear(n_embd, hidden_sz, bias=False)
         self.value = nn.Linear(hidden_sz, n_embd, bias=False)
         self.receptance = nn.Linear(n_embd, n_embd, bias=False)
         self.receptance.init_scale = 0
         self.value.init_scale = 0
 
-        # 经典 token-shift（RWKV ChannelMix 的做法）
+        # token shift (as in RWKV ChannelMix)
         if CLASSIC_SHIFT_CFM:
             ddd, _, r10 = classic_maa(n_embd, layer_id, n_layer)
             self.time_maa_k = nn.Parameter(1.0 - torch.pow(ddd, r10))
             self.time_maa_r = nn.Parameter(1.0 - torch.pow(ddd, r10))
 
-        # 自适应频率混合分支
+        # adaptive frequency mixing branch
         self.freq_mixer = AdaptiveFrequencyMixer(
             channels=n_embd,
             num_freq_bands=num_freq_bands
         )
 
-        # 双分支融合权重
+        # fusion of the two branches
         self.branch_weights = nn.Parameter(torch.tensor([0.5, 0.5]))
 
-        # 层衰减门控
+        # depth-dependent gate
         if MIX_GATE == 'depth':
             ratio = 1.0 - (layer_id / n_layer)
             self.mix_gate = nn.Parameter(torch.ones(1, 1, n_embd) * ratio)
@@ -638,7 +637,7 @@ class ImprovedVRWKV_ChannelMix(nn.Module):
 
         shortcut_for_branches = shortcut
 
-        # 分支1: 自适应频率混合
+        # branch 1: adaptive frequency mixing
         if patch_resolution is not None:
             h, w = patch_resolution
             x_conv = shortcut.view(B, h, w, C).permute(0, 3, 1, 2).contiguous()
@@ -659,7 +658,7 @@ class ImprovedVRWKV_ChannelMix(nn.Module):
             else:
                 x_freq = torch.zeros_like(x)
 
-        # 分支2: RWKV通道混合
+        # branch 2: channel mixing
         if CLASSIC_SHIFT_CFM:
             if patch_resolution is None:
                 hw = int(math.sqrt(T))
@@ -669,7 +668,7 @@ class ImprovedVRWKV_ChannelMix(nn.Module):
             xk = shortcut_for_branches + xx * self.time_maa_k
             xr = shortcut_for_branches + xx * self.time_maa_r
         else:
-            xr, xk = shortcut_for_branches, shortcut_for_branches  # 使用相同的输入
+            xr, xk = shortcut_for_branches, shortcut_for_branches  # same input
         k = self.key(xk)
         k = torch.square(torch.relu(k))
         kv = self.value(k)
@@ -678,14 +677,14 @@ class ImprovedVRWKV_ChannelMix(nn.Module):
 
         out = self.fusion(x_rwkv,x_freq)
 
-        # 层衰减融合
+        # gated output
         if MIX_GATE == 'depth':
             out = out * self.mix_gate + shortcut * (1 - self.mix_gate)
 
         return out
 
 class RWKV_Block(nn.Module):
-    """RWKV块"""
+    """RWKV block: SSM + CFM."""
 
     def __init__(self, n_embd, n_head, n_layer, layer_id,
                  shift_mode='q_shift_multihead', shift_pixel=1,
@@ -697,18 +696,18 @@ class RWKV_Block(nn.Module):
         self.ln2 = nn.LayerNorm(n_embd)
         self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
 
-        # is_first 由 BasicLayer 给出；为 None 时退回原来的判断
+        # is_first is given by BasicLayer; fall back to layer_id == 0 if None
         self.has_ln0 = (self.layer_id == 0) if is_first is None else is_first
         if self.has_ln0:
             self.ln0 = nn.LayerNorm(n_embd)
 
-        # 改进的空间混合
+        # spatial mixing (SSM)
         self.att = SparseRWKV_Branch(
             n_embd, n_head, n_layer, layer_id,
             shift_pixel=shift_pixel
         )
 
-        # 改进的通道混合
+        # channel mixing (CFM)
         self.ffn = ImprovedVRWKV_ChannelMix(
             n_embd, n_layer, layer_id,
             hidden_rate=hidden_rate, num_freq_bands=6
@@ -750,8 +749,8 @@ class BasicLayer(nn.Module):
         self.use_checkpoint = use_checkpoint
 
         def ids(i):
-            # 返回 (用于深度初始化的 layer_id, n_layer)
-            if DEPTH_INDEX == 'block':          # 假定各 RWKVM 的 block 数相同（depths=[6,6,6,6]）
+            # returns (layer_id, n_layer) for the depth-dependent initialization
+            if DEPTH_INDEX == 'block':          # assumes equal depths, e.g. [6, 6, 6, 6]
                 return layer_id * depth + i, n_layer * depth
             return layer_id, n_layer
 
@@ -781,7 +780,7 @@ class BasicLayer(nn.Module):
 
 
 class RWKV_RSTB(nn.Module):
-    """残差RWKV Transformer块"""
+    """Residual group of RWKV blocks (RWKVM)."""
 
     def __init__(self, dim, input_resolution, depth, n_head, n_layer, layer_id,
                  shift_mode='q_shift_multihead', init_mode='fancy', shift_pixel=1,
@@ -821,10 +820,6 @@ class RWKV_RSTB(nn.Module):
 
 
 class RWKV_LRRNet(nn.Module):
-    """
-    改进的RWKV低秩迭代去噪网络
-    集成了双RWKV分支空间混合和自适应频率通道混合
-    """
 
     def __init__(self, img_size=64, patch_size=1, in_chans=3,
                  embed_dim=64, depths=[6, 6, 6, 6], mlp_ratio=4.,
@@ -833,7 +828,7 @@ class RWKV_LRRNet(nn.Module):
                  post_norm=False, with_cp=False,
                  drop_rate=0.1, drop_path_rate=0.1,
                  norm_layer=nn.LayerNorm, patch_norm=True,
-                 use_checkpoint=False, img_range=1., resi_connection='1conv',
+                 use_checkpoint=False, img_range=1., resi_connection='3conv',
                  **kwargs):
         super().__init__()
 
@@ -841,7 +836,7 @@ class RWKV_LRRNet(nn.Module):
         num_out_ch = in_chans
         self.img_range = img_range
 
-        # 图像归一化
+        # image normalization
         if in_chans == 3:
             rgb_mean = (0.4488, 0.4371, 0.4040)
             self.mean = torch.Tensor(rgb_mean).view(1, 3, 1, 1)
@@ -850,16 +845,16 @@ class RWKV_LRRNet(nn.Module):
 
         self.mlp_ratio = mlp_ratio
 
-        # 1. 浅层特征提取
+        # 1. shallow feature extraction
         self.conv_first = nn.Conv2d(num_in_ch, embed_dim, 3, 1, 1)
 
-        # 2. 深层特征提取
+        # 2. deep feature extraction
         self.num_layers = len(depths)
         self.embed_dim = embed_dim
         self.patch_norm = patch_norm
         self.num_features = embed_dim
 
-        # Patch嵌入
+        # patch embedding
         self.patch_embed = PatchEmbed(
             img_size=img_size, patch_size=patch_size, in_chans=embed_dim, embed_dim=embed_dim,
             norm_layer=norm_layer if self.patch_norm else None)
@@ -867,17 +862,17 @@ class RWKV_LRRNet(nn.Module):
         patches_resolution = self.patch_embed.patches_resolution
         self.patches_resolution = patches_resolution
 
-        # Patch反嵌入
+        # patch unembedding
         self.patch_unembed = PatchUnEmbed(
             img_size=img_size, patch_size=patch_size, in_chans=embed_dim, embed_dim=embed_dim,
             norm_layer=norm_layer if self.patch_norm else None)
 
         self.pos_drop = nn.Dropout(p=drop_rate)
 
-        # DropPath衰减
+        # stochastic depth decay rule
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, sum(depths))]
 
-        # 构建RWKV-LRR层
+        # build the RWKVM layers
         self.layers = nn.ModuleList()
         for i_layer in range(self.num_layers):
             layer = RWKV_RSTB(
@@ -905,7 +900,7 @@ class RWKV_LRRNet(nn.Module):
 
         self.norm = norm_layer(self.num_features)
 
-        # 深层特征提取的最后一个卷积层
+        # last convolution of the deep feature extraction
         if resi_connection == '1conv':
             self.conv_after_body = nn.Conv2d(embed_dim, embed_dim, 3, 1, 1)
         elif resi_connection == '3conv':
@@ -917,7 +912,7 @@ class RWKV_LRRNet(nn.Module):
                 nn.Conv2d(embed_dim // 4, embed_dim, 3, 1, 1)
             )
 
-        # 3. 图像重建
+        # 3. image reconstruction
         self.conv_last = nn.Conv2d(embed_dim, num_out_ch, 3, 1, 1)
 
         self.apply(self._init_weights)
@@ -958,22 +953,22 @@ class RWKV_LRRNet(nn.Module):
     def forward(self, x):
         H, W = x.shape[2:]
 
-        # 图像归一化
+        # image normalization
         x_normalized = x * self.img_range
 
-        # 浅层特征提取
+        # shallow features
         x_first = self.conv_first(x_normalized)
 
-        # 深层特征提取
+        # deep features
         res = self.conv_after_body(self.forward_features(x_first)) + x_first
 
-        # 图像重建
+        # reconstruction
         x_denoised = self.conv_last(res)
 
-        # 反归一化
+        # de-normalization
         output = x_denoised / self.img_range
 
-        # 确保输出在合理范围
+        # clamp the output
         output = torch.clamp(output, 0, 1)
 
         return output
@@ -989,9 +984,9 @@ class RWKV_LRRNet(nn.Module):
         return flops
 
 
-# ===== 训练辅助函数（可学习 ρ）=====
+# ===== Training helpers (learnable rho) =====
 def make_param_groups(model, lr=1e-4, weight_decay=1e-4, rho_lr=1e-3):
-    """AdamW 参数组：sparse_ratio 单独一组，不加 weight decay（否则被拉向 ρ=0.5），学习率 rho_lr。"""
+    """AdamW parameter groups: sparse_ratio in its own group without weight decay (which would pull rho to 0.5) and with lr rho_lr."""
     rho_p, others = [], []
     for n, p in model.named_parameters():
         (rho_p if n.endswith('sparse_ratio') else others).append(p)
@@ -1000,24 +995,24 @@ def make_param_groups(model, lr=1e-4, weight_decay=1e-4, rho_lr=1e-3):
 
 
 def get_rhos(model):
-    """返回 {block 名: ρ}，ρ = sigmoid(sparse_ratio)。"""
+    """Returns {block name: rho} with rho = sigmoid(sparse_ratio)."""
     return {n[:-len('.att.sparse_ratio')]: float(torch.sigmoid(p.detach()))
             for n, p in model.named_parameters() if n.endswith('.att.sparse_ratio')}
 
 
 # ============================================================
-# 10. 测试和使用示例
+# Quick test
 # ============================================================
 
 if __name__ == '__main__':
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
     print("=" * 60)
-    print("改进的RWKV-LRR低秩迭代去噪网络")
-    print("双RWKV分支 + 自适应频率混合")
+    print("SAR-RWKV")
+    print("SSM + CFM")
     print("=" * 60)
 
-    # 创建模型
+    # build the model
     model = RWKV_LRRNet(
         img_size=256,
         patch_size=1,
@@ -1037,21 +1032,21 @@ if __name__ == '__main__':
         resi_connection='3conv',
     ).to(device)
 
-    # 测试前向传播
+    # test forward pass
     x = torch.randn(1, 1, 256, 256).to(device)
-    print(f"\n输入形状: {x.shape}")
+    print(f"\nInput shape: {x.shape}")
 
     with torch.no_grad():
         output = model(x)
 
-    print(f"输出形状: {output.shape}")
-    print(f"参数量: {sum(p.numel() for p in model.parameters()) / 1e6:.2f}M")
+    print(f"Output shape: {output.shape}")
+    print(f"Parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.2f}M")
 
     print("\n" + "=" * 60)
-    print("模型架构总结:")
+    print("Architecture:")
     print("=" * 60)
-    print("空间混合: 双RWKV分支 (密集全局 + 稀疏局部)")
-    print("通道混合: 自适应频率混合 + RWKV通道混合")
+    print("Spatial mixing: SSM (sparse bidirectional WKV)")
+    print("Channel mixing: CFM (channel mixing + AFM, fused by AFF)")
     print("=" * 60)
 
 
