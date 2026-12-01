@@ -1,0 +1,13 @@
+torch>=2.0
+torchvision
+timm
+einops
+numpy
+opencv-python
+pillow
+scikit-image
+torchmetrics
+pytorch-msssim
+tqdm
+setuptools
+flash-linear-attention
